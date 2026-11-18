@@ -1,0 +1,36 @@
+{
+  "name": "@local/dsh-time-feeling",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "时间感：每个轮次开始时向模型上下文注入一条带本地时区 ISO 8601 时间的锚点消息，并随会话日志持久化。DSH Host 插件。",
+  "license": "MIT",
+  "author": "JMX2033",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "time",
+    "time-awareness",
+    "context"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  }
+}

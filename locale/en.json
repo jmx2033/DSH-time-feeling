@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Time Feeling",
+    "description": "Injects one local-time anchor message at the start of every turn and records it in the session log, so the model can order events and resolve relative times like \"yesterday\" or \"half an hour ago\"."
+  }
+}

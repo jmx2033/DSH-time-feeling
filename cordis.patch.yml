@@ -1,0 +1,5 @@
+- insert:
+    - id: time-feeling
+      name: '@local/dsh-time-feeling'
+      config:
+        enabled: true
