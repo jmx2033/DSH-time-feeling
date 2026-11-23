@@ -6,6 +6,11 @@
  * 进会话日志，因此在任何后续轮次、乃至会话恢复之后，模型都能依据锚点排列事件
  * 先后。
  *
+ * v0.3.0 —— 统一状态签名：每轮首步计算 { 今天, 压缩计数 }，与上一轮注入时
+ * 记录的签名对比。签名没变 → 常规两行锚点；签名变化（跨日/压缩）→ 附加状态
+ * 说明。v0.2.0 的「压缩后补注」成为该机制的特例，不再需要独立监听器决定
+ * 「何时补注」——`session/event` 监听降级为压缩计数缓存（只计数，不决策）。
+ *
  * 接缝（对照 0.2.1-rc.2 源码复核）：
  *   - 入口是 `agent/pre-step` waterfall（轮次边界的模型可见消息入口），不是
  *     `turn/*` 持久事件。`turn/start` 提交早于 inbox claim，而 `agent.inject()`
@@ -21,34 +26,16 @@
 import { createZoneFormatter, daySpan, formatIsoTimestamp, localDayString, resolveTimeZone } from './lib/time.js'
 import {
   buildAnchorText,
-  buildTimelineText,
   createAnchorMessage,
   isAnchorMessage,
 } from './lib/message.js'
+import { buildStatusNote } from './lib/state.js'
 
 /** Cordis 插件名，用于 Loader 诊断。 */
 export const name = 'time-feeling'
 
 /** 每个轮次只处理第一个 step：`turn()` 内首个 pre-step 的 step 恒为 1。 */
 const FIRST_STEP = 1
-
-/**
- * 读会话首条事件的本地日期，用于压缩后补注历史跨度。
- * `agent.session` 与 `snapshotEvents()` 是 agent loop 实例的运行时能力
- * （官方 time-context 同样按 `agent.session` 取数），不可用时降级返回 undefined。
- * @param {{ session?: { snapshotEvents?: () => Array<{ time?: number }> } } | undefined} agent
- * @returns {string | undefined} `YYYY-MM-DD`。
- */
-function firstEventDay(agent) {
-  try {
-    const events = agent?.session?.snapshotEvents?.()
-    if (!Array.isArray(events) || events.length === 0) return undefined
-    const time = events[0]?.time
-    return typeof time === 'number' ? localDayString(time) : undefined
-  } catch {
-    return undefined
-  }
-}
 
 /**
  * 归一化并校验配置。
@@ -99,6 +86,31 @@ function normalizeConfig(config) {
 }
 
 /**
+ * 读会话首条事件的本地日期。
+ * `agent.session` 与 `snapshotEvents()` 是 agent loop 实例的运行时能力
+ * （官方 time-context 同样按 `agent.session` 取数），不可用时降级返回 undefined。
+ * @param {{ session?: { snapshotEvents?: () => Array<{ time?: number }> } } | undefined} agent
+ * @param {(event: unknown) => boolean} [isOwnAnchor] - 识别本插件锚点的谓词。
+ * @param {'first'|'last'} [which] - 取首条还是最近一条。
+ * @returns {string | undefined} `YYYY-MM-DD`。
+ */
+function sessionEventDay(agent, which, isOwnAnchor) {
+  try {
+    const events = agent?.session?.snapshotEvents?.()
+    if (!Array.isArray(events) || events.length === 0) return undefined
+    const ordered = which === 'last' ? [...events].reverse() : events
+    for (const event of ordered) {
+      if (isOwnAnchor !== undefined && !isOwnAnchor(event)) continue
+      const time = event?.time
+      return typeof time === 'number' ? localDayString(time) : undefined
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * 注册每轮一次的锚点注入。
  * @param {import('@deepseek-ai/cordis').Context} ctx - 插件上下文；注册随其销毁。
  * @param {unknown} config - `enabled` / `timeZone` / `template` / `note`。
@@ -112,19 +124,21 @@ export function apply(ctx, config) {
   const formatter = zone === undefined ? undefined : createZoneFormatter(zone)
   const zoneLabel = zone === undefined ? '本地时区' : `${zone} 时区`
 
-  /** 压缩后待补注的会话：sessionId → { count, lastTime }。进程内状态，重启后从零计。 */
-  const pendingCompactions = new Map()
+  /** 每会话的注入状态：签名（上一轮）+ 压缩计数（session/event 增量维护）。 */
+  const states = new Map()
 
-  // 持久会话事件流里的压缩完成事件：只作触发源，不改写会话。
+  const ownAnchor = (event) => {
+    const message = event?.data?.message ?? event?.data
+    return isAnchorMessage(message)
+  }
+
+  // 压缩计数缓存：只计数，不做决策（v0.2.0 的「压缩后补注」已并入统一签名）。
   ctx.on('session/event', (session, event) => {
     if (event === null || typeof event !== 'object' || event.type !== 'compaction/end') return
     const id = session?.id
     if (typeof id !== 'string' || id.length === 0) return
-    const previous = pendingCompactions.get(id)
-    pendingCompactions.set(id, {
-      count: (previous?.count ?? 0) + 1,
-      lastTime: typeof event.time === 'number' ? event.time : Date.now(),
-    })
+    const state = states.get(id)
+    if (state !== undefined) state.compactions += 1
   })
 
   ctx.on('agent/pre-step', async (payload, next) => {
@@ -144,50 +158,64 @@ export function apply(ctx, config) {
     // 兜底：同批消息里已有锚点时不再叠加。
     if (messages.some(isAnchorMessage)) return decision
 
-    const additions = []
-
-    // 压缩后补注时间线锚点：摘要不记日期，跨日历史会被并进「最近」。
-    const pending = payload.agent === undefined ? undefined : pendingCompactions.get(payload.agent.id)
-    if (pending !== undefined) {
+    const agentId = payload.agent?.id
+    let state = agentId === undefined ? undefined : states.get(agentId)
+    if (state === undefined && agentId !== undefined) {
+      // 新进程视角：从日志恢复「最近一条锚点日期 + 历史压缩次数」，
+      // 避免重启后首个轮次丢失跨日/压缩信号。
+      const lastAnchorDay = sessionEventDay(payload.agent, 'last', ownAnchor)
+      let compactions = 0
       try {
-        const firstDay = firstEventDay(payload.agent)
-        const span =
-          firstDay === undefined ? undefined : daySpan(firstDay, localDayString(Date.now()))
-        additions.push(
-          createAnchorMessage(
-            buildTimelineText({
-              firstDay,
-              daySpan: span === undefined ? undefined : span + 1, // 含首尾两个自然日
-              compactionCount: pending.count,
-              lastCompaction: formatIsoTimestamp(new Date(pending.lastTime), formatter),
-            }),
-            'timeline',
-          ),
-        )
-        pendingCompactions.delete(payload.agent.id)
-      } catch (error) {
-        // 时间线补注失败不消费记录，下一轮首步再试。
-        ctx.logger?.warn?.(`time-feeling: skipped timeline anchor: ${String(error)}`)
+        compactions = (payload.agent?.session?.snapshotEvents?.() ?? []).filter(
+          (event) => event?.type === 'compaction/end',
+        ).length
+      } catch {
+        compactions = 0
       }
+      state = { lastToday: undefined, lastCompactions: 0, lastAnchorDay, compactions, hasInjected: false }
+      states.set(agentId, state)
+    }
+
+    let today
+    let statusNote
+    try {
+      today = localDayString(Date.now())
+      statusNote = buildStatusNote({
+        today,
+        previous: state?.hasInjected
+          ? { today: state.lastToday, compactions: state.lastCompactions }
+          : undefined,
+        lastAnchorDay: state?.lastAnchorDay,
+        firstDay: sessionEventDay(payload.agent, 'first', undefined),
+        compactions: state?.compactions ?? 0,
+      })
+    } catch (error) {
+      // 状态说明故障不阻断常规锚点。
+      ctx.logger?.warn?.(`time-feeling: status note skipped: ${String(error)}`)
+      statusNote = undefined
+      today = today ?? localDayString(Date.now())
     }
 
     try {
-      additions.push(
-        createAnchorMessage(
-          buildAnchorText({
-            time: formatIsoTimestamp(new Date(), formatter),
-            zone: zoneLabel,
-            template: options.template,
-            note: options.note,
-          }),
-        ),
-      )
+      const anchorText = buildAnchorText({
+        time: formatIsoTimestamp(new Date(), formatter),
+        zone: zoneLabel,
+        template: options.template,
+        note: statusNote === undefined ? options.note : `${options.note ?? ''}${options.note === undefined ? '' : '\n'}${statusNote}`,
+      })
+      const anchor = createAnchorMessage(anchorText)
+      if (state !== undefined) {
+        // 注入成功才推进签名快照：失败时保留旧值，下一轮重试同样的对比。
+        state.hasInjected = true
+        state.lastToday = today
+        state.lastCompactions = state.compactions
+        state.lastAnchorDay = today
+      }
+      return { ...decision, messages: [...messages, anchor] }
     } catch (error) {
       // 锚点故障绝不能拖垮轮次本身：放弃本次注入即可。
       ctx.logger?.warn?.(`time-feeling: skipped anchor injection: ${String(error)}`)
-      if (additions.length === 0) return decision
+      return decision
     }
-
-    return { ...decision, messages: [...messages, ...additions] }
   })
 }
