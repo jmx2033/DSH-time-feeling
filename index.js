@@ -86,27 +86,41 @@ function normalizeConfig(config) {
 }
 
 /**
- * 读会话首条事件的本地日期。
- * `agent.session` 与 `snapshotEvents()` 是 agent loop 实例的运行时能力
- * （官方 time-context 同样按 `agent.session` 取数），不可用时降级返回 undefined。
- * @param {{ session?: { snapshotEvents?: () => Array<{ time?: number }> } } | undefined} agent
- * @param {(event: unknown) => boolean} [isOwnAnchor] - 识别本插件锚点的谓词。
- * @param {'first'|'last'} [which] - 取首条还是最近一条。
- * @returns {string | undefined} `YYYY-MM-DD`。
+ * 一次性读取会话事实：首事件日期、最近一条锚点日期、成功压缩次数。
+ * 单次遍历正序取首日与计数，单次倒序取最近锚点——不复制数组、不 `reverse()`。
+ * `resolved: false` 表示快照不可用（异常或形状不符），调用方应保留重试机会，
+ * 不能把一次失败永久缓存成「历史为空」。
+ * @param {unknown} agent - pre-step 载荷里的 agent。
+ * @param {Intl.DateTimeFormat} [formatter] - 与锚点时间共用的时区格式化器。
+ * @param {(event: unknown) => boolean} isOwnAnchor - 识别本插件锚点的谓词。
+ * @returns {{ resolved: boolean, firstDay?: string, lastAnchorDay?: string, compactions: number }}
  */
-function sessionEventDay(agent, which, isOwnAnchor) {
+function readSessionFacts(agent, formatter, isOwnAnchor) {
   try {
     const events = agent?.session?.snapshotEvents?.()
-    if (!Array.isArray(events) || events.length === 0) return undefined
-    const ordered = which === 'last' ? [...events].reverse() : events
-    for (const event of ordered) {
-      if (isOwnAnchor !== undefined && !isOwnAnchor(event)) continue
-      const time = event?.time
-      return typeof time === 'number' ? localDayString(time) : undefined
+    if (!Array.isArray(events)) return { resolved: false, compactions: 0 }
+
+    let firstDay
+    let compactions = 0
+    for (const event of events) {
+      if (firstDay === undefined && typeof event?.time === 'number') {
+        firstDay = localDayString(event.time, formatter)
+      }
+      // 只数成功的压缩：失败的尝试同样会发 compaction/end，但并未替换历史。
+      if (event?.type === 'compaction/end' && event.data?.error === undefined) compactions += 1
     }
-    return undefined
+
+    let lastAnchorDay
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (!isOwnAnchor(event)) continue
+      if (typeof event?.time === 'number') lastAnchorDay = localDayString(event.time, formatter)
+      break
+    }
+
+    return { resolved: true, firstDay, lastAnchorDay, compactions }
   } catch {
-    return undefined
+    return { resolved: false, compactions: 0 }
   }
 }
 
@@ -124,21 +138,47 @@ export function apply(ctx, config) {
   const formatter = zone === undefined ? undefined : createZoneFormatter(zone)
   const zoneLabel = zone === undefined ? '本地时区' : `${zone} 时区`
 
-  /** 每会话的注入状态：签名（上一轮）+ 压缩计数（session/event 增量维护）。 */
-  const states = new Map()
+  /**
+   * 每会话的注入状态：签名（上一轮）+ 压缩计数（session/event 增量维护）。
+   * 以 Session 对象为键的弱引用：条目随会话对象被回收而消失，不会按历史 agent
+   * 数量无限累积（子代理尤其会放大这一点）。同 ID 重新恢复会构造新的 Session，
+   * 自然重新初始化状态。
+   */
+  const states = new WeakMap()
 
   const ownAnchor = (event) => {
     const message = event?.data?.message ?? event?.data
     return isAnchorMessage(message)
   }
 
-  // 压缩计数缓存：只计数，不做决策（v0.2.0 的「压缩后补注」已并入统一签名）。
+  // 事件回调承担两件事：压缩计数缓存，以及「候选锚点是否真的进入日志」的确认。
+  // 确认必须是 post-commit：pre-step 返回决策后宿主还要做请求准备，失败则消息
+  // 不会落 user/message——签名若提前推进，下一轮就漏掉了该重试的跨日/压缩说明。
   ctx.on('session/event', (session, event) => {
-    if (event === null || typeof event !== 'object' || event.type !== 'compaction/end') return
-    const id = session?.id
-    if (typeof id !== 'string' || id.length === 0) return
-    const state = states.get(id)
-    if (state !== undefined) state.compactions += 1
+    if (event === null || typeof event !== 'object') return
+    if (session === null || typeof session !== 'object') return
+    const state = states.get(session)
+    if (state === undefined) return
+
+    if (event.type === 'user/message') {
+      const message = event.data?.message ?? event.data
+      const pending = state.pending
+      if (pending !== undefined && message?.id === pending.id) {
+        // 候选确实提交了：用候选保存的计数提升为已确认签名，不读实时值
+        // （否则会吞掉请求准备期间新发生的压缩变化）。
+        state.hasInjected = true
+        state.lastToday = pending.today
+        state.lastCompactions = pending.compactions
+        state.lastFirstDay = state.firstDay
+        state.lastAnchorDay = pending.today
+        state.pending = undefined
+      }
+      return
+    }
+
+    if (event.type === 'compaction/end' && event.data?.error === undefined) {
+      state.compactions += 1
+    }
   })
 
   ctx.on('agent/pre-step', async (payload, next) => {
@@ -158,58 +198,70 @@ export function apply(ctx, config) {
     // 兜底：同批消息里已有锚点时不再叠加。
     if (messages.some(isAnchorMessage)) return decision
 
-    const agentId = payload.agent?.id
-    let state = agentId === undefined ? undefined : states.get(agentId)
-    if (state === undefined && agentId !== undefined) {
-      // 新进程视角：从日志恢复「最近一条锚点日期 + 历史压缩次数」，
-      // 避免重启后首个轮次丢失跨日/压缩信号。
-      const lastAnchorDay = sessionEventDay(payload.agent, 'last', ownAnchor)
-      let compactions = 0
-      try {
-        compactions = (payload.agent?.session?.snapshotEvents?.() ?? []).filter(
-          (event) => event?.type === 'compaction/end',
-        ).length
-      } catch {
-        compactions = 0
+    // 每轮只采样一次时钟：锚点时间、状态日期、跨度都必须出自同一时刻，
+    // 否则恰好跨午夜时会出现「锚点 12-31 / 今天已是 01-01」。
+    const now = new Date()
+
+    const session = payload.agent?.session
+    let state = session === undefined ? undefined : states.get(session)
+    if (state === undefined && session !== undefined) {
+      // 新进程视角：从日志恢复「首日 + 最近锚点日期 + 历史压缩次数」，
+      // 避免重启后首个轮次丢失跨日/压缩信号。整份快照只读这一次。
+      const facts = readSessionFacts(payload.agent, formatter, ownAnchor)
+      state = {
+        lastToday: undefined,
+        lastCompactions: 0,
+        lastFirstDay: undefined,
+        lastAnchorDay: facts.lastAnchorDay,
+        compactions: facts.compactions,
+        firstDay: facts.firstDay,
+        // 读取失败不算「历史为空」：留着重试，别把一次异常永久缓存成无首日。
+        firstDayResolved: facts.resolved,
+        hasInjected: false,
+        pending: undefined,
       }
-      state = { lastToday: undefined, lastCompactions: 0, lastAnchorDay, compactions, hasInjected: false }
-      states.set(agentId, state)
+      states.set(session, state)
+    } else if (state !== undefined && !state.firstDayResolved) {
+      // 上一轮读取失败过：本轮重试一次（同轮不重试，避免一次失败读两遍）。
+      const facts = readSessionFacts(payload.agent, formatter, ownAnchor)
+      if (facts.resolved) {
+        state.firstDay = facts.firstDay
+        state.firstDayResolved = true
+      }
     }
 
     let today
     let statusNote
     try {
-      today = localDayString(Date.now())
+      today = localDayString(now.getTime(), formatter)
       statusNote = buildStatusNote({
         today,
         previous: state?.hasInjected
-          ? { today: state.lastToday, compactions: state.lastCompactions }
+          ? { today: state.lastToday, compactions: state.lastCompactions, firstDay: state.lastFirstDay }
           : undefined,
         lastAnchorDay: state?.lastAnchorDay,
-        firstDay: sessionEventDay(payload.agent, 'first', undefined),
+        firstDay: state?.firstDay,
         compactions: state?.compactions ?? 0,
       })
     } catch (error) {
       // 状态说明故障不阻断常规锚点。
       ctx.logger?.warn?.(`time-feeling: status note skipped: ${String(error)}`)
       statusNote = undefined
-      today = today ?? localDayString(Date.now())
+      today = today ?? localDayString(now.getTime(), formatter)
     }
 
     try {
       const anchorText = buildAnchorText({
-        time: formatIsoTimestamp(new Date(), formatter),
+        time: formatIsoTimestamp(now, formatter),
         zone: zoneLabel,
         template: options.template,
         note: statusNote === undefined ? options.note : `${options.note ?? ''}${options.note === undefined ? '' : '\n'}${statusNote}`,
       })
       const anchor = createAnchorMessage(anchorText)
       if (state !== undefined) {
-        // 注入成功才推进签名快照：失败时保留旧值，下一轮重试同样的对比。
-        state.hasInjected = true
-        state.lastToday = today
-        state.lastCompactions = state.compactions
-        state.lastAnchorDay = today
+        // 只登记候选，不推进已确认签名：等 session/event 看到这条 id 落盘再提升。
+        // 宿主在返回决策后仍可能因请求准备失败而不提交该消息。
+        state.pending = { id: anchor.id, today, compactions: state.compactions }
       }
       return { ...decision, messages: [...messages, anchor] }
     } catch (error) {

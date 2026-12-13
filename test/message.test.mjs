@@ -4,9 +4,7 @@ import assert from 'node:assert/strict'
 import {
   ANCHOR_PREFIX,
   ANCHOR_SOURCE_KIND,
-  TIMELINE_PREFIX,
   buildAnchorText,
-  buildTimelineText,
   createAnchorMessage,
   isAnchorMessage,
 } from '../lib/message.js'
@@ -86,53 +84,9 @@ test('自识别：普通用户消息、助手消息、无效值都不命中', ()
   assert.equal(isAnchorMessage({ role: 'user', content: [] }), false)
 })
 
-test('时间线锚点：带首日与跨度', () => {
-  const text = buildTimelineText({
-    firstDay: '2026-10-23',
-    daySpan: 19,
-    compactionCount: 11,
-    lastCompaction: TIME,
-  })
-  assert.ok(text.startsWith(TIMELINE_PREFIX))
-  assert.ok(text.includes('自 2026-10-23'))
-  assert.ok(text.includes('19 个自然日'))
-  assert.ok(text.includes('11 次上下文压缩'))
-  assert.ok(text.includes(TIME))
-  assert.ok(text.includes('不要合并为同一天'))
-})
-
-test('时间线锚点：首日不可知时降级', () => {
-  const text = buildTimelineText({
-    firstDay: undefined,
-    daySpan: undefined,
-    compactionCount: 1,
-    lastCompaction: TIME,
-  })
-  assert.ok(text.startsWith(TIMELINE_PREFIX))
-  assert.ok(!text.includes('本会话自'))
-  assert.ok(text.includes('1 次上下文压缩'))
-})
-
-test('时间线锚点：跨度不足两天时不提自然日', () => {
-  const text = buildTimelineText({
-    firstDay: '2026-11-10',
-    daySpan: 1,
-    compactionCount: 2,
-    lastCompaction: TIME,
-  })
-  assert.ok(text.includes('自 2026-11-10'))
-  assert.ok(!text.includes('自然日'))
-})
-
-test('时间线锚点：非法次数或时间戳抛错', () => {
-  assert.throws(() => buildTimelineText({ compactionCount: 0, lastCompaction: TIME }), TypeError)
-  assert.throws(() => buildTimelineText({ compactionCount: 1, lastCompaction: '' }), TypeError)
-})
-
-test('消息 form：timeline 子类型可构造且被自识别命中', () => {
-  const message = createAnchorMessage('时间线', 'timeline')
+test('消息形状：单一 anchor form 带出处标记且被自识别命中', () => {
+  const message = createAnchorMessage('锚点')
   assert.equal(message.source.kind, ANCHOR_SOURCE_KIND)
-  assert.equal(message.source.form, 'timeline')
+  assert.equal(message.source.form, 'anchor')
   assert.equal(isAnchorMessage(message), true)
-  assert.throws(() => createAnchorMessage('x', 'bogus'), TypeError)
 })

@@ -14,7 +14,42 @@ const userMessage = (text) => ({
 
 const enter = (messages, extra = {}) => ({ kind: 'enter', messages, ...extra })
 
-/** 最小假上下文：只记录注册的监听器并驱动一次 pre-step waterfall。 */
+/**
+ * 固定测试时钟与显示时区：两者一起固定，断言才不依赖运行机器的时区与真实日期。
+ * 否则在午夜边界或 DST 切换日，夹具与插件可能取到不同日期（甚至静默跳过断言）。
+ */
+const TZ = 'Asia/Shanghai'
+const FIXED_NOW = Date.parse('2026-11-24T10:00:00+08:00')
+const TODAY = '2026-11-24'
+const YESTERDAY = '2026-11-23'
+
+/** 冻结 Date 到 FIXED_NOW，测试结束自动恢复。 */
+function freezeClock(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: FIXED_NOW })
+  t.after(() => t.mock.timers.reset())
+}
+
+/** 某日上海 10:00 的 epoch 毫秒（用 UTC 表达，不依赖宿主时区）。 */
+const dayAt10 = (day) => {
+  const [year, month, date] = day.split('-').map(Number)
+  return Date.UTC(year, month - 1, date, 2, 0, 0)
+}
+
+const anchorEventAt = (day) => ({
+  type: 'user/message',
+  time: dayAt10(day),
+  data: {
+    id: `old-anchor-${day}`,
+    role: 'user',
+    content: [{ type: 'text', text: `[时间锚点] 旧锚点 ${day}` }],
+    source: { kind: 'time-feeling', form: 'anchor' },
+  },
+})
+
+/**
+ * 最小假宿主：记录监听器、驱动 pre-step、并可模拟「消息真正落盘」与压缩事件。
+ * `commit()` 是关键——签名只有在 post-commit 确认后才推进。
+ */
 function harness(config) {
   const listeners = []
   const ctx = {
@@ -25,16 +60,35 @@ function harness(config) {
     logger: { warn() {} },
   }
   apply(ctx, config)
+
+  // 状态以 Session 对象为键，所以这里必须复用同一个对象，不能拿 id 字符串代替。
+  let lastSession
+  const emit = (event) => {
+    if (lastSession === undefined) return
+    listeners.find((item) => item.event === 'session/event')?.listener(lastSession, event)
+  }
+
   return {
     listeners,
     async run(payload, decision) {
+      lastSession = payload.agent?.session
       const entry = listeners.find((item) => item.event === 'agent/pre-step')
       if (entry === undefined) return decision
       return entry.listener(payload, async () => decision)
     },
-    feed(event) {
-      const entry = listeners.find((item) => item.event === 'session/event')
-      entry?.listener({ id: event.sessionId }, event)
+    /** 模拟宿主把决策里的锚点写入 Session 日志（post-commit）。 */
+    commit(decision) {
+      const messages = decision?.messages
+      if (!Array.isArray(messages) || messages.length === 0) return
+      emit({ type: 'user/message', data: messages[messages.length - 1] })
+    },
+    /** 模拟一次压缩结束事件；failed=true 表示该次压缩失败。 */
+    feedCompaction(failed = false) {
+      emit({
+        type: 'compaction/end',
+        time: Date.now(),
+        ...(failed ? { data: { error: 'compaction failed' } } : {}),
+      })
     },
   }
 }
@@ -46,6 +100,13 @@ const basePayload = (step, turn = 1, agent = undefined) => ({
   agent,
 })
 
+const sessionWith = (days) => ({
+  id: 'agent',
+  session: { snapshotEvents: () => days.map(anchorEventAt) },
+})
+
+const anchorText = (decision) => decision.messages[decision.messages.length - 1].content[0].text
+
 test('轮次首个 step 恰好注入一条锚点，追加在末尾', async () => {
   const { run } = harness({})
   const decision = await run(basePayload(1), enter([userMessage('你好')], { startsRequestSeries: true }))
@@ -56,54 +117,61 @@ test('轮次首个 step 恰好注入一条锚点，追加在末尾', async () =>
   assert.equal(anchor.source.kind, 'time-feeling')
   assert.ok(anchor.content[0].text.startsWith('[时间锚点]'))
   assert.match(anchor.content[0].text, ISO_SHAPE)
-  // 保留决策上的其它字段（如 startsRequestSeries），不越权删除。
   assert.equal(decision.startsRequestSeries, true)
 })
 
 test('首轮无历史锚点：纯两行锚点，无状态说明', async () => {
   const { run } = harness({})
-  const agent = { id: 'fresh', session: { snapshotEvents: () => [] } }
-  const decision = await run(basePayload(1, 1, agent), enter([userMessage('你好')]))
-  const text = decision.messages[1].content[0].text
+  const decision = await run(basePayload(1, 1, sessionWith([])), enter([userMessage('你好')]))
+  const text = anchorText(decision)
   assert.equal(text.split('\n').length, 2)
   assert.ok(!text.includes('今天已是'))
   assert.ok(!text.includes('压缩'))
 })
 
-test('重启恢复：日志里最近锚点是昨天 → 首轮带跨日说明', async () => {
-  const { run } = harness({})
-  const now = new Date()
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
-  const yesterdayMs = Date.now() - 86_400_000
-  const yd = new Date(yesterdayMs)
-  const yesterday = `${yd.getFullYear()}-${String(yd.getMonth() + 1).padStart(2, '0')}-${String(yd.getDate()).padStart(2, '0')}`
-  const agent = {
-    id: 'resumed',
-    session: {
-      snapshotEvents: () => [
-        { type: 'turn/start', time: yesterdayMs, data: { turn: 1 } },
-        { type: 'user/message', time: yesterdayMs, data: { id: 'a1', role: 'user', content: [{ type: 'text', text: '昨天的消息' }], source: { kind: 'user' } } },
-        { type: 'user/message', time: yesterdayMs, data: { id: 'a2', role: 'user', content: [{ type: 'text', text: `[时间锚点] 昨日锚点 ${today === yesterday ? '占位' : ''}` }], source: { kind: 'time-feeling', form: 'anchor' } } },
-        { type: 'compaction/end', time: yesterdayMs },
-      ],
-    },
-  }
-  const decision = await run(basePayload(1, 2, agent), enter([userMessage('继续')]))
-  const text = decision.messages[1].content[0].text
-  if (today !== yesterday) {
-    assert.ok(text.includes(`今天已是 ${today}`), text)
-    assert.ok(text.includes(`最近一条锚点在 ${yesterday}`), text)
-  }
-  assert.ok(text.includes('压缩'), text)
+test('01-a：候选未提交时，下一轮仍带同样的跨日说明', async (t) => {
+  freezeClock(t)
+  const { run } = harness({ timeZone: TZ })
+  const agent = sessionWith([YESTERDAY])
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  assert.ok(anchorText(first).includes(`今天已是 ${TODAY}`), anchorText(first))
+  // 不调用 commit：模拟宿主请求准备失败、消息未落盘。
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  assert.ok(anchorText(second).includes(`今天已是 ${TODAY}`), anchorText(second))
 })
 
-test('同日连续轮次：第二条起仍是纯两行锚点', async () => {
-  const { run } = harness({})
-  const agent = { id: 'same-day', session: { snapshotEvents: () => [] } }
+test('01-b：提交确认后，下一轮回到常规两行', async (t) => {
+  freezeClock(t)
+  const { run, commit } = harness({ timeZone: TZ })
+  const agent = sessionWith([YESTERDAY])
   const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
-  assert.equal(first.messages[1].content[0].text.split('\n').length, 2)
+  assert.ok(anchorText(first).includes('今天已是'))
+  commit(first)
   const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
-  assert.equal(second.messages[1].content[0].text.split('\n').length, 2)
+  assert.equal(anchorText(second).split('\n').length, 2, anchorText(second))
+})
+
+test('01-c：候选生成后新增压缩，提交后下一轮仍能检测该压缩', async (t) => {
+  freezeClock(t)
+  const { run, commit, feedCompaction } = harness({ timeZone: TZ })
+  const agent = sessionWith([TODAY])
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  assert.ok(!anchorText(first).includes('压缩'))
+  // 请求准备期间发生了一次压缩，随后候选才落盘。
+  feedCompaction()
+  commit(first)
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  assert.ok(anchorText(second).includes('已被压缩 1 次'), anchorText(second))
+})
+
+test('同日连续轮次：提交后第二条起仍是纯两行锚点', async () => {
+  const { run, commit } = harness({})
+  const agent = sessionWith([])
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  assert.equal(anchorText(first).split('\n').length, 2)
+  commit(first)
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  assert.equal(anchorText(second).split('\n').length, 2)
 })
 
 test('轮内后续 step 原样放行，不重复注入', async () => {
@@ -144,7 +212,7 @@ test('enabled=false 时不注册任何监听', () => {
 test('显式时区配置生效', async () => {
   const { run } = harness({ timeZone: 'Asia/Shanghai' })
   const decision = await run(basePayload(1), enter([userMessage('你好')]))
-  const text = decision.messages[1].content[0].text
+  const text = anchorText(decision)
   assert.ok(text.includes('+08:00'), text)
   assert.ok(text.includes('Asia/Shanghai 时区'), text)
 })
@@ -156,16 +224,101 @@ test('非法配置在激活期抛错', () => {
   assert.throws(() => harness([]), TypeError)
 })
 
-test('压缩计数经 session/event 增量维护，签名变化后附加压缩说明', async () => {
-  const { run, feed } = harness({})
-  const agent = { id: 'compacted', session: { snapshotEvents: () => [] } }
+test('压缩计数增量维护：提交后下一轮出压缩说明，再下一轮回到两行', async () => {
+  const { run, commit, feedCompaction } = harness({})
+  const agent = sessionWith([])
   const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
-  assert.ok(!first.messages[1].content[0].text.includes('压缩'))
-  feed({ sessionId: 'compacted', type: 'compaction/end', time: Date.now() })
+  assert.ok(!anchorText(first).includes('压缩'))
+  commit(first)
+  feedCompaction()
   const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
-  const text = second.messages[1].content[0].text
-  assert.ok(text.includes('已被压缩 1 次'), text)
-  // 第三轮（无新压缩）回到纯两行。
+  assert.ok(anchorText(second).includes('已被压缩 1 次'), anchorText(second))
+  commit(second)
   const third = await run(basePayload(1, 3, agent), enter([userMessage('第三轮')]))
-  assert.ok(!third.messages[1].content[0].text.includes('压缩'))
+  assert.ok(!anchorText(third).includes('压缩'), anchorText(third))
+})
+
+test('03：失败的压缩不计入计数', async () => {
+  const { run, commit, feedCompaction } = harness({})
+  const agent = sessionWith([])
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  commit(first)
+  feedCompaction(true)
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  assert.ok(!anchorText(second).includes('压缩'), anchorText(second))
+})
+
+test('05：状态按 Session 对象隔离，同 ID 的新 Session 重走恢复', async (t) => {
+  freezeClock(t)
+  const { run, commit } = harness({ timeZone: TZ })
+  const sessionA = { id: 'same-id', snapshotEvents: () => [anchorEventAt(YESTERDAY)] }
+  const sessionB = { id: 'same-id', snapshotEvents: () => [anchorEventAt(YESTERDAY)] }
+  const a1 = await run(basePayload(1, 1, { id: 'same-id', session: sessionA }), enter([userMessage('A1')]))
+  assert.ok(anchorText(a1).includes('今天已是'), anchorText(a1))
+  commit(a1)
+  // B 与 A 同 ID 但不是同一个 Session 对象：应重新从日志恢复，而不是继承 A 的签名。
+  const b1 = await run(basePayload(1, 1, { id: 'same-id', session: sessionB }), enter([userMessage('B1')]))
+  assert.ok(anchorText(b1).includes('今天已是'), anchorText(b1))
+})
+
+test('09：会话事实只读一次快照，稳定后不再全量扫日志', async (t) => {
+  freezeClock(t)
+  const { run, commit } = harness({ timeZone: TZ })
+  let calls = 0
+  const agent = {
+    id: 'counted',
+    session: {
+      snapshotEvents: () => {
+        calls += 1
+        return [anchorEventAt(YESTERDAY)]
+      },
+    },
+  }
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  commit(first)
+  const afterFirst = calls
+  assert.equal(afterFirst, 1, `初始化应只读一次快照，实际 ${afterFirst} 次`)
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  commit(second)
+  await run(basePayload(1, 3, agent), enter([userMessage('第三轮')]))
+  assert.equal(calls, afterFirst, `后续轮次不应再读快照，实际 ${calls} 次`)
+})
+
+test('09：快照读取失败不被缓存成「历史为空」，下一轮重试', async (t) => {
+  freezeClock(t)
+  const { run, commit } = harness({ timeZone: TZ })
+  let attempt = 0
+  const agent = {
+    id: 'flaky',
+    session: {
+      snapshotEvents: () => {
+        attempt += 1
+        if (attempt === 1) throw new Error('snapshot unavailable')
+        return [anchorEventAt('2026-11-20')]
+      },
+    },
+  }
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  assert.ok(!anchorText(first).includes('自然日'), anchorText(first))
+  commit(first)
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  assert.ok(anchorText(second).includes('本会话自 2026-11-20 起'), anchorText(second))
+})
+
+test('03：恢复路径同样只数成功的压缩', async () => {
+  const { run } = harness({})
+  const agent = {
+    id: 'agent',
+    session: {
+      snapshotEvents: () => [
+        { type: 'compaction/end', time: Date.now() },
+        { type: 'compaction/end', time: Date.now(), data: { error: 'boom' } },
+        { type: 'compaction/end', time: Date.now() },
+      ],
+    },
+  }
+  const decision = await run(basePayload(1, 1, agent), enter([userMessage('继续')]))
+  const text = anchorText(decision)
+  assert.ok(text.includes('2 次'), text)
+  assert.ok(!text.includes('3 次'), text)
 })
