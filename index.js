@@ -169,6 +169,9 @@ export function apply(ctx, config) {
         state.hasInjected = true
         state.lastToday = pending.today
         state.lastCompactions = pending.compactions
+        // 携带候选时刻的「计数是否可信」：降级锚点提交时计数是占位零值，
+        // 之后恢复出历史压缩必须用历史措辞补报，不能拿零值做差量。
+        state.lastCompactionsKnown = pending.compactionsKnown
         state.lastFirstDay = state.firstDay
         state.lastAnchorDay = pending.today
         state.pending = undefined
@@ -211,22 +214,31 @@ export function apply(ctx, config) {
       state = {
         lastToday: undefined,
         lastCompactions: 0,
+        lastCompactionsKnown: facts.resolved, // 未恢复成功时计数是占位零值，不可作差量基准
         lastFirstDay: undefined,
         lastAnchorDay: facts.lastAnchorDay,
         compactions: facts.compactions,
         firstDay: facts.firstDay,
         // 读取失败不算「历史为空」：留着重试，别把一次异常永久缓存成无首日。
-        firstDayResolved: facts.resolved,
+        factsResolved: facts.resolved,
         hasInjected: false,
         pending: undefined,
       }
       states.set(session, state)
-    } else if (state !== undefined && !state.firstDayResolved) {
+    } else if (state !== undefined && !state.factsResolved) {
       // 上一轮读取失败过：本轮重试一次（同轮不重试，避免一次失败读两遍）。
+      // 恢复必须应用**全部**事实——首日、最近锚点日期、历史压缩次数——缺一项
+      // 都会让跨日/压缩说明永久丢失（标记成功后不再重试）。
       const facts = readSessionFacts(payload.agent, formatter, ownAnchor)
       if (facts.resolved) {
         state.firstDay = facts.firstDay
-        state.firstDayResolved = true
+        state.lastAnchorDay = facts.lastAnchorDay
+        // 压缩总数从完整快照**覆盖**，不累加：监听期间收到并已计入的结束事件
+        // 本就包含在这份快照里，再累加会重复统计。
+        state.compactions = facts.compactions
+        state.factsResolved = true
+        // 注意：这里只恢复事实，不动 hasInjected/lastToday/lastCompactions——
+        // 「事实读到」不等于「锚点已提交」，已确认签名必须原样保留。
       }
     }
 
@@ -237,7 +249,12 @@ export function apply(ctx, config) {
       statusNote = buildStatusNote({
         today,
         previous: state?.hasInjected
-          ? { today: state.lastToday, compactions: state.lastCompactions, firstDay: state.lastFirstDay }
+          ? {
+              today: state.lastToday,
+              compactions: state.lastCompactions,
+              firstDay: state.lastFirstDay,
+              compactionsKnown: state.lastCompactionsKnown,
+            }
           : undefined,
         lastAnchorDay: state?.lastAnchorDay,
         firstDay: state?.firstDay,
@@ -261,7 +278,12 @@ export function apply(ctx, config) {
       if (state !== undefined) {
         // 只登记候选，不推进已确认签名：等 session/event 看到这条 id 落盘再提升。
         // 宿主在返回决策后仍可能因请求准备失败而不提交该消息。
-        state.pending = { id: anchor.id, today, compactions: state.compactions }
+        state.pending = {
+          id: anchor.id,
+          today,
+          compactions: state.compactions,
+          compactionsKnown: state.factsResolved,
+        }
       }
       return { ...decision, messages: [...messages, anchor] }
     } catch (error) {

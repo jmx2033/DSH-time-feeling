@@ -166,6 +166,29 @@ test('previous.today 与 today 同值但 lastAnchorDay 不同：不触发（签�
   assert.equal(note, undefined)
 })
 
+test('R1：previous.compactionsKnown=false 时用历史措辞，不拿占位零值做差量', () => {
+  const note = buildStatusNote({
+    today: '2026-11-24',
+    previous: { today: '2026-11-24', compactions: 0, compactionsKnown: false },
+    lastAnchorDay: '2026-11-24',
+    firstDay: '2026-10-23',
+    compactions: 2,
+  })
+  assert.ok(note.includes('会话历史已记录 2 次'), note)
+  assert.ok(!note.includes('自上一条锚点以来'), note)
+})
+
+test('R1：计数可信时仍用差量措辞', () => {
+  const note = buildStatusNote({
+    today: '2026-11-24',
+    previous: { today: '2026-11-24', compactions: 2, compactionsKnown: true },
+    lastAnchorDay: '2026-11-24',
+    firstDay: '2026-10-23',
+    compactions: 3,
+  })
+  assert.ok(note.includes('自上一条锚点以来上下文已被压缩 1 次'), note)
+})
+
 test('非法输入抛 TypeError', () => {
   assert.throws(() => buildStatusNote({ today: '11-23', previous: undefined, compactions: 0 }), TypeError)
   assert.throws(() => buildStatusNote({ today: '2026-11-23', previous: undefined, compactions: -1 }), TypeError)

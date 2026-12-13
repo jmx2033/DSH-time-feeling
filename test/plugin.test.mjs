@@ -305,6 +305,90 @@ test('09：快照读取失败不被缓存成「历史为空」，下一轮重试
   assert.ok(anchorText(second).includes('本会话自 2026-11-20 起'), anchorText(second))
 })
 
+/** 昨日锚点 + N 次成功压缩的会话历史夹具（DST 安全，用固定 epoch）。 */
+const historyWith = (compactionCount) => {
+  const events = [anchorEventAt(YESTERDAY)]
+  for (let index = 0; index < compactionCount; index += 1) {
+    events.push({ type: 'compaction/end', time: dayAt10(YESTERDAY) + index * 1000 })
+  }
+  return events
+}
+
+/** 第一次快照抛错、之后返回完整历史。 */
+const flakySession = (history, state) => ({
+  id: 'r1',
+  session: {
+    snapshotEvents: () => {
+      state.attempts += 1
+      if (state.attempts === 1) throw new Error('snapshot unavailable')
+      return history
+    },
+  },
+})
+
+test('R1-a：首次快照失败、候选未提交，恢复后含跨日与历史压缩说明', async (t) => {
+  freezeClock(t)
+  const { run } = harness({ timeZone: TZ })
+  const state = { attempts: 0 }
+  const agent = flakySession(historyWith(2), state)
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  // 降级轮：既无跨度也无压缩说明（历史未知）。
+  assert.ok(!anchorText(first).includes('压缩'), anchorText(first))
+  // 不提交：模拟请求准备失败。
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  const text = anchorText(second)
+  assert.ok(text.includes(`今天已是 ${TODAY}`), text)
+  assert.ok(text.includes('本会话自'), text)
+  assert.ok(text.includes('会话历史已记录 2 次'), text)
+  assert.ok(!text.includes('自上一条锚点以来'), text)
+})
+
+test('R1-b：降级候选已提交，恢复后用历史措辞补报，不误报为锚点后增量', async (t) => {
+  freezeClock(t)
+  const { run, commit } = harness({ timeZone: TZ })
+  const state = { attempts: 0 }
+  const agent = flakySession(historyWith(2), state)
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  commit(first) // 降级锚点已落盘，签名里的计数是占位零值。
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  const text = anchorText(second)
+  // 这 2 次压缩发生在降级锚点之前，不能用「自锚点以来 2 次」的差量措辞。
+  assert.ok(text.includes('会话历史已记录 2 次'), text)
+  assert.ok(!text.includes('自上一条锚点以来'), text)
+})
+
+test('R1-c：恢复补报未提交，下一轮仍补报', async (t) => {
+  freezeClock(t)
+  const { run, commit } = harness({ timeZone: TZ })
+  const state = { attempts: 0 }
+  const agent = flakySession(historyWith(1), state)
+  await run(basePayload(1, 1, agent), enter([userMessage('第一轮')])) // 失败降级
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  assert.ok(anchorText(second).includes('会话历史已记录 1 次'), anchorText(second))
+  // 补报轮未提交：下一轮必须仍带补报。
+  const third = await run(basePayload(1, 3, agent), enter([userMessage('第三轮')]))
+  assert.ok(anchorText(third).includes('会话历史已记录 1 次'), anchorText(third))
+  // 提交补报后，才回到正常两行。
+  commit(third)
+  const fourth = await run(basePayload(1, 4, agent), enter([userMessage('第四轮')]))
+  assert.equal(anchorText(fourth).split('\n').length, 2, anchorText(fourth))
+})
+
+test('R1-d：失败期间收到成功压缩，完整快照恢复后不重复计数', async (t) => {
+  freezeClock(t)
+  const { run, feedCompaction } = harness({ timeZone: TZ })
+  const state = { attempts: 0 }
+  // 快照里有 2 次历史压缩；失败期间监听又收到 1 次成功事件。
+  const agent = flakySession(historyWith(2), state)
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  feedCompaction() // 失败窗口内到达，state.compactions 由监听 +1（此时仍是占位基线）。
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  const text = anchorText(second)
+  // 恢复用快照覆盖计数，监听期间的那次已被快照包含，不能累加成 3。
+  assert.ok(text.includes('会话历史已记录 2 次'), text)
+  assert.ok(!text.includes('3 次'), text)
+})
+
 test('03：恢复路径同样只数成功的压缩', async () => {
   const { run } = harness({})
   const agent = {
