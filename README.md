@@ -73,6 +73,11 @@
   `messages`，语义最强且没有时机竞态。
 - **不 import 任何宿主包**：只用 `node:crypto` / `node:util` 级别的内置能力与相对
   路径，插件包无需声明 dsh 包的依赖。
+- **历史读取兼容两代 DSH（v0.4.2）**：读历史事实优先用异步 `session.readEvents()`；
+  宿主只有已废弃的 `snapshotEvents()` 时回退到它。读取期间对同一 Session 的并发
+  请求共享同一个 Promise，不重复读日志。已在 DSH 0.3.0-rc.5 实测：
+  `agent/pre-step` 新增的 `modelSelection` 字段不影响本插件（不读取该字段），
+  `step === 1` 语义、`user/message` 落盘与 `compaction/end` 的 `error` 字段均未变。
 - **自识别不依赖模型可见性**：`source.kind: 'time-feeling'` 用于宿主侧与下游插件
   （如 daily-summary）识别和过滤；官方适配器序列化请求时不发送该字段，模型看到的
   是正文前缀 `[时间锚点]`。因此精简文本时删掉「无需回复」尾行的理由是省 token，

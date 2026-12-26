@@ -389,6 +389,90 @@ test('R1-d：失败期间收到成功压缩，完整快照恢复后不重复计�
   assert.ok(!text.includes('3 次'), text)
 })
 
+test('readEvents：优先用异步 readEvents，不调用已废弃的 snapshotEvents', async (t) => {
+  freezeClock(t)
+  const { run } = harness({ timeZone: TZ })
+  let readEventsCalls = 0
+  let snapshotCalls = 0
+  const history = [anchorEventAt(YESTERDAY), { type: 'compaction/end', time: dayAt10(YESTERDAY) + 1 }]
+  const agent = {
+    id: 'modern',
+    session: {
+      readEvents: async () => {
+        readEventsCalls += 1
+        return history
+      },
+      snapshotEvents: () => {
+        snapshotCalls += 1
+        throw new Error('snapshotEvents must not be called')
+      },
+    },
+  }
+  const decision = await run(basePayload(1, 1, agent), enter([userMessage('继续')]))
+  assert.equal(snapshotCalls, 0, '不应调用 snapshotEvents')
+  assert.equal(readEventsCalls, 1)
+  const text = anchorText(decision)
+  assert.ok(text.includes(`今天已是 ${TODAY}`), text)
+  assert.ok(text.includes('会话历史已记录 1 次'), text)
+})
+
+test('readEvents：宿主没有 readEvents 时回退 snapshotEvents', async (t) => {
+  freezeClock(t)
+  const { run } = harness({ timeZone: TZ })
+  const agent = sessionWith([YESTERDAY])
+  assert.equal(agent.session.readEvents, undefined)
+  const decision = await run(basePayload(1, 1, agent), enter([userMessage('继续')]))
+  assert.ok(anchorText(decision).includes(`今天已是 ${TODAY}`), anchorText(decision))
+})
+
+test('readEvents：并发 pre-step 共享同一次日志读取', async (t) => {
+  freezeClock(t)
+  const { run } = harness({ timeZone: TZ })
+  let calls = 0
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const agent = {
+    id: 'conc',
+    session: {
+      readEvents: async () => {
+        calls += 1
+        await gate
+        return [anchorEventAt(YESTERDAY)]
+      },
+    },
+  }
+  const first = run(basePayload(1, 1, agent), enter([userMessage('甲')]))
+  const second = run(basePayload(1, 1, agent), enter([userMessage('乙')]))
+  release()
+  const [a, b] = await Promise.all([first, second])
+  assert.equal(calls, 1, `并发应只读一次日志，实际 ${calls} 次`)
+  assert.equal(a.messages[a.messages.length - 1].role, 'user')
+  assert.equal(b.messages[b.messages.length - 1].role, 'user')
+})
+
+test('readEvents：reject 时不污染轮次，留待下轮重试', async (t) => {
+  freezeClock(t)
+  const { run } = harness({ timeZone: TZ })
+  let calls = 0
+  const agent = {
+    id: 'rejecting',
+    session: {
+      readEvents: async () => {
+        calls += 1
+        if (calls === 1) throw new Error('readEvents failed')
+        return [anchorEventAt(YESTERDAY)]
+      },
+    },
+  }
+  const first = await run(basePayload(1, 1, agent), enter([userMessage('第一轮')]))
+  assert.equal(first.messages.length, 2)
+  assert.ok(!anchorText(first).includes('今天已是'))
+  const second = await run(basePayload(1, 2, agent), enter([userMessage('第二轮')]))
+  assert.ok(anchorText(second).includes(`今天已是 ${TODAY}`), anchorText(second))
+})
+
 test('03：恢复路径同样只数成功的压缩', async () => {
   const { run } = harness({})
   const agent = {

@@ -95,9 +95,21 @@ function normalizeConfig(config) {
  * @param {(event: unknown) => boolean} isOwnAnchor - 识别本插件锚点的谓词。
  * @returns {{ resolved: boolean, firstDay?: string, lastAnchorDay?: string, compactions: number }}
  */
-function readSessionFacts(agent, formatter, isOwnAnchor) {
+function readSessionEvents(session) {
+  // 新版 DSH（0.3.0-rc.5）把同步 snapshotEvents() 标为 @deprecated（"new calls are
+  // prohibited"），推荐异步 readEvents()。优先 readEvents，旧宿主无该方法时回退。
+  if (session !== null && typeof session === 'object' && typeof session.readEvents === 'function') {
+    return Promise.resolve().then(() => session.readEvents())
+  }
+  if (session !== null && typeof session === 'object' && typeof session.snapshotEvents === 'function') {
+    return Promise.resolve().then(() => session.snapshotEvents())
+  }
+  return Promise.resolve(undefined)
+}
+
+async function readSessionFacts(session, formatter, isOwnAnchor) {
   try {
-    const events = agent?.session?.snapshotEvents?.()
+    const events = await readSessionEvents(session)
     if (!Array.isArray(events)) return { resolved: false, compactions: 0 }
 
     let firstDay
@@ -145,6 +157,20 @@ export function apply(ctx, config) {
    * 自然重新初始化状态。
    */
   const states = new WeakMap()
+
+  /** 同一 Session 正在进行的读取 Promise：异步 readEvents 期间避免并发轮次重复读。 */
+  const loadingFacts = new WeakMap()
+  const loadFacts = (session) => {
+    const existing = loadingFacts.get(session)
+    if (existing !== undefined) return existing
+    const task = readSessionFacts(session, formatter, ownAnchor)
+      .catch(() => ({ resolved: false, compactions: 0 }))
+      .finally(() => {
+        loadingFacts.delete(session)
+      })
+    loadingFacts.set(session, task)
+    return task
+  }
 
   const ownAnchor = (event) => {
     const message = event?.data?.message ?? event?.data
@@ -205,31 +231,47 @@ export function apply(ctx, config) {
     // 否则恰好跨午夜时会出现「锚点 12-31 / 今天已是 01-01」。
     const now = new Date()
 
-    const session = payload.agent?.session
+    const session =
+      payload.agent?.session !== null && typeof payload.agent?.session === 'object'
+        ? payload.agent.session
+        : undefined
     let state = session === undefined ? undefined : states.get(session)
     if (state === undefined && session !== undefined) {
       // 新进程视角：从日志恢复「首日 + 最近锚点日期 + 历史压缩次数」，
       // 避免重启后首个轮次丢失跨日/压缩信号。整份快照只读这一次。
-      const facts = readSessionFacts(payload.agent, formatter, ownAnchor)
-      state = {
-        lastToday: undefined,
-        lastCompactions: 0,
-        lastCompactionsKnown: facts.resolved, // 未恢复成功时计数是占位零值，不可作差量基准
-        lastFirstDay: undefined,
-        lastAnchorDay: facts.lastAnchorDay,
-        compactions: facts.compactions,
-        firstDay: facts.firstDay,
-        // 读取失败不算「历史为空」：留着重试，别把一次异常永久缓存成无首日。
-        factsResolved: facts.resolved,
-        hasInjected: false,
-        pending: undefined,
+      const facts = await loadFacts(session)
+      // 并发防护：await 期间别的轮次可能已经建立了 state 并确认了签名——
+      // 那时不能整体覆盖，只能补齐未恢复的事实。
+      const existing = states.get(session)
+      if (existing !== undefined) {
+        if (!existing.factsResolved && facts.resolved) {
+          existing.firstDay = facts.firstDay
+          existing.lastAnchorDay = facts.lastAnchorDay
+          existing.compactions = facts.compactions
+          existing.factsResolved = true
+        }
+        state = existing
+      } else {
+        state = {
+          lastToday: undefined,
+          lastCompactions: 0,
+          lastCompactionsKnown: facts.resolved, // 未恢复成功时计数是占位零值，不可作差量基准
+          lastFirstDay: undefined,
+          lastAnchorDay: facts.lastAnchorDay,
+          compactions: facts.compactions,
+          firstDay: facts.firstDay,
+          // 读取失败不算「历史为空」：留着重试，别把一次异常永久缓存成无首日。
+          factsResolved: facts.resolved,
+          hasInjected: false,
+          pending: undefined,
+        }
+        states.set(session, state)
       }
-      states.set(session, state)
     } else if (state !== undefined && !state.factsResolved) {
       // 上一轮读取失败过：本轮重试一次（同轮不重试，避免一次失败读两遍）。
       // 恢复必须应用**全部**事实——首日、最近锚点日期、历史压缩次数——缺一项
       // 都会让跨日/压缩说明永久丢失（标记成功后不再重试）。
-      const facts = readSessionFacts(payload.agent, formatter, ownAnchor)
+      const facts = await loadFacts(session)
       if (facts.resolved) {
         state.firstDay = facts.firstDay
         state.lastAnchorDay = facts.lastAnchorDay
